@@ -2,6 +2,7 @@ const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
 require('dotenv').config()
 const express = require('express')
 const cors = require('cors')
+const { requireUser } = require('./auth')
 
 const app = express()
 const port = process.env.PORT || 5000
@@ -27,6 +28,21 @@ const client = new MongoClient(uri, {
     }
 });
 
+// Reject malformed ids before they reach the database.
+app.param('id', (req, res, next, id) => {
+    if (!ObjectId.isValid(id)) {
+        return res.status(400).send({ error: 'Invalid id' });
+    }
+    next();
+});
+
+// Copies only the expected text fields from a request body.
+const pick = (body, fields) => Object.fromEntries(
+    fields.filter(f => ['string', 'number'].includes(typeof body?.[f])).map(f => [f, body[f]])
+);
+const visaFields = ['countryName', 'countryImage', 'visaType', 'processingTime', 'fee', 'validity', 'applicationMethod', 'ageRestriction', 'description'];
+const documents = body => (Array.isArray(body?.requiredDocuments) ? body.requiredDocuments.map(String) : []);
+
 async function run() {
     try {
         // Connect the client to the server	(optional starting in v4.7)
@@ -40,14 +56,14 @@ async function run() {
 
 
         app.get("/allVisa", async (req, res) => {
-            const cursor = visaCollection.find();
+            const cursor = visaCollection.find({}, { projection: { userEmail: 0 } });
             const result = await cursor.toArray();
             res.send(result)
 
         })
         app.get("/latestVisa", async (req, res) => {
             try {
-                const cursor = visaCollection.find().sort({ createdAt: -1 }).limit(6);
+                const cursor = visaCollection.find({}, { projection: { userEmail: 0 } }).sort({ createdAt: -1 }).limit(6);
                 const result = await cursor.toArray();
                 res.send(result)
             }
@@ -59,13 +75,9 @@ async function run() {
 
         })
 
-        app.get("/myAddedVisa", async (req, res) => {
+        app.get("/myAddedVisa", requireUser, async (req, res) => {
             try {
-                const userEmail = req.query.email;
-
-                if (!userEmail) {
-                    return res.status(400).send({ error: "Email is required to fetch user-specific data" });
-                }
+                const userEmail = req.userEmail;
                 const cursor = visaCollection.find({ userEmail })
                 const result = await cursor.toArray();
                 res.send(result)
@@ -76,13 +88,9 @@ async function run() {
             }
         })
 
-        app.get("/applyVisa", async (req, res) => {
+        app.get("/applyVisa", requireUser, async (req, res) => {
             try {
-                const email = req.query.email;
-
-                if (!email) {
-                    return res.status(400).send({ error: "Email is required to fetch user-specific data" });
-                }
+                const email = req.userEmail;
                 const cursor = applyVisaCollection.find({ email })
                 const result = await cursor.toArray();
                 res.send(result)
@@ -93,9 +101,9 @@ async function run() {
             }
         })
 
-        app.delete("/applyVisa/:id", async (req, res) => {
+        app.delete("/applyVisa/:id", requireUser, async (req, res) => {
             const id = req.params.id;
-            const query = { _id: new ObjectId(id) };
+            const query = { _id: new ObjectId(id), email: req.userEmail };
 
             try {
                 const result = await applyVisaCollection.deleteOne(query);
@@ -110,7 +118,7 @@ async function run() {
             const id = req.params.id;
 
             try {
-                const visa = await visaCollection.findOne({ _id: new ObjectId(id) });
+                const visa = await visaCollection.findOne({ _id: new ObjectId(id) }, { projection: { userEmail: 0 } });
                 if (visa) {
                     res.send(visa);
                 } else {
@@ -124,20 +132,27 @@ async function run() {
 
 
 
-        app.post('/addVisa', async (req, res) => {
-            const newVisa = req.body;
+        app.post('/addVisa', requireUser, async (req, res) => {
+            const newVisa = {
+                ...pick(req.body, visaFields),
+                requiredDocuments: documents(req.body),
+                userEmail: req.userEmail,
+                createdAt: new Date().toISOString(),
+            };
 
             const result = await visaCollection.insertOne(newVisa)
             res.send(result)
         })
 
 
-        app.post('/applyVisa', async (req, res) => {
+        app.post('/applyVisa', requireUser, async (req, res) => {
             try {
-                const newVisa = req.body;
-                console.log("Received visa application data:", newVisa);  // Log incoming data
+                const newVisa = {
+                    ...pick(req.body, ['name', 'country_Name', 'country_Image', 'visa_Type', 'processing_Time', 'Fee', 'Validity', 'Application_method']),
+                    email: req.userEmail,
+                    Applied_date: new Date().toISOString(),
+                };
                 const result = await applyVisaCollection.insertOne(newVisa);
-                console.log("Visa application inserted:", result);
                 res.send(result);
             } catch (error) {
                 console.error("Error handling visa application:", error);
@@ -147,29 +162,16 @@ async function run() {
 
 
 
-        app.put('/allVisa/:id', async (req, res) => {
+        app.put('/allVisa/:id', requireUser, async (req, res) => {
             const id = req.params.id;
-            const filter = { _id: new ObjectId(id) };
-            const options = { upsert: true };
-            const updatedVisa = req.body;
+            const filter = { _id: new ObjectId(id), userEmail: req.userEmail };
 
             const updateDoc = {
-                $set: {
-                    countryName: updatedVisa.countryName,
-                    countryImage: updatedVisa.countryImage,
-                    visaType: updatedVisa.visaType,
-                    processingTime: updatedVisa.processingTime,
-                    fee: updatedVisa.fee,
-                    validity: updatedVisa.validity,
-                    applicationMethod: updatedVisa.applicationMethod,
-                    ageRestriction: updatedVisa.ageRestriction,
-                    description: updatedVisa.description,
-                    requiredDocuments: updatedVisa.requiredDocuments,
-                },
+                $set: { ...pick(req.body, visaFields), requiredDocuments: documents(req.body) },
             };
 
             try {
-                const result = await visaCollection.updateOne(filter, updateDoc, options);
+                const result = await visaCollection.updateOne(filter, updateDoc);
                 res.send(result);
             } catch (error) {
                 console.error("Error updating visa:", error);
@@ -179,31 +181,17 @@ async function run() {
 
 
         // User related api
-        app.get('/users', async (req, res) => {
-            const cursor = userCollection.find()
-            const result = await cursor.toArray()
-            res.send(result)
-        })
-
-        app.post('/users', async (req, res) => {
-            const newUser = req.body;
+        app.post('/users', requireUser, async (req, res) => {
+            const newUser = { ...pick(req.body, ['name', 'photo']), email: req.userEmail };
             const result = await userCollection.insertOne(newUser)
             res.send(result)
         })
 
-        app.delete("/users/:id", async (req, res) => {
-            const id = req.params.id
-            const query = { _id: new ObjectId(id) }
-            const result = await userCollection.deleteOne(query)
-            res.send(result)
-        })
-
-        app.patch('/users', async (req, res) => {
-            const email = req.body.email;
-            const filter = { email }
+        app.patch('/users', requireUser, async (req, res) => {
+            const filter = { email: req.userEmail }
             const updateDoc = {
                 $set: {
-                    lastSignInTime: req.body?.lastSignInTime
+                    lastSignInTime: String(req.body?.lastSignInTime ?? '')
                 }
 
             }
